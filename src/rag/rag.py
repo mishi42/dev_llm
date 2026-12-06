@@ -85,19 +85,63 @@ def split_text(text: str, chunk_size: int = 800, overlap: int = 120) -> list[str
     return [chunk for _, chunk in iter_chunks(normalize_text(text), chunk_size, overlap)]
 
 
-def document_chunks(path: Path, text: str, contextual: bool):
-    if not contextual:
-        for chunk in split_text(text):
-            yield chunk, chunk
-        return
+MARKDOWN_HEADING = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+([^\n]+)", re.MULTILINE)
+RECURSIVE_BOUNDARIES = (
+    re.compile(r"\n(?:[^\S\n]*\n)+"),
+    re.compile(r"[。！？]+|[.!?]+(?=\s|$)"),
+    re.compile(r"\n"),
+)
+
+
+def iter_recursive_chunks(text: str, headings: list, chunk_size: int = 800):
+    """見出しで区切り、長い範囲だけ段落・文・行・文字に分割する。"""
+    def split(start: int, end: int, level: int):
+        if end - start <= chunk_size:
+            yield start, end
+            return
+        if level == len(RECURSIVE_BOUNDARIES):
+            for offset in range(start, end, chunk_size):
+                yield offset, min(offset + chunk_size, end)
+            return
+
+        boundaries = [start]
+        boundaries.extend(match.end() for match in RECURSIVE_BOUNDARIES[level].finditer(text, start, end))
+        if boundaries[-1] != end:
+            boundaries.append(end)
+        pending = start
+        for left, right in zip(boundaries, boundaries[1:]):
+            if right - pending > chunk_size:
+                if pending < left:
+                    yield pending, left
+                pending = left
+            if right - left > chunk_size:
+                yield from split(left, right, level + 1)
+                pending = right
+        if pending < end:
+            yield pending, end
+
+    section_bounds = [0, *(h.start() for h in headings if h.start() > 0), len(text)]
+    for start, end in zip(section_bounds, section_bounds[1:]):
+        for left, right in split(start, end, 0):
+            raw = text[left:right]
+            chunk = raw.strip()
+            if chunk:
+                yield left + len(raw) - len(raw.lstrip()), chunk
+
+
+def document_chunks(path: Path, text: str, contextual: bool, chunking: str = "standard"):
+    text = text.replace("\r\n", "\n").replace("\r", "\n") if chunking == "recursive" else normalize_text(text)
+    headings = list(MARKDOWN_HEADING.finditer(text)) if path.suffix.lower() == ".md" else []
+    chunks = iter_recursive_chunks(text, headings) if chunking == "recursive" else iter_chunks(text)
 
     #contextural chunking
-    text = normalize_text(text)
-    headings = list(re.finditer(r"^(#{1,6})[ \t]+([^\n]+)", text, re.MULTILINE)) if path.suffix.lower() == ".md" else []
     title = next((h[2].strip() for h in headings if h[1] == "#"), path.stem)
     section = ""
     next_heading = 0
-    for offset, chunk in iter_chunks(text):
+    for offset, chunk in chunks:
+        if not contextual:
+            yield chunk, chunk
+            continue
         while next_heading < len(headings) and headings[next_heading].start() <= offset:
             section = headings[next_heading][2].strip()
             next_heading += 1
@@ -124,7 +168,10 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 #DBを作成して、チャンク化されたテキストをレコードとして格納し、embedding情報を付与する
-def ingest(folder: Path, db_path: Path, embed_model: str, batch_size: int = 32, *, contextual: bool = False) -> None:
+def ingest(
+    folder: Path, db_path: Path, embed_model: str, batch_size: int = 32,
+    *, contextual: bool = False, chunking: str = "standard",
+) -> None:
     if not folder.exists() or not folder.is_dir():
         raise RuntimeError(f"文書フォルダが見つかりません: {folder}")
 
@@ -135,7 +182,7 @@ def ingest(folder: Path, db_path: Path, embed_model: str, batch_size: int = 32, 
     records: list[tuple[str, int, str, str, str]] = []
     for path in files:
         text = read_document(path)
-        for index, (chunk, embedding_input) in enumerate(document_chunks(path, text, contextual)):
+        for index, (chunk, embedding_input) in enumerate(document_chunks(path, text, contextual, chunking)):
             digest = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
             records.append((str(path), index, chunk, digest, embedding_input))
 
@@ -569,6 +616,7 @@ def main() -> None:
 
     ingest_parser = subparsers.add_parser("ingest", help="フォルダ内のtxt/md/pdfをインデックス化")
     ingest_parser.add_argument("folder", type=Path, help="文書フォルダ")
+    ingest_parser.add_argument("--chunking", choices=("standard", "recursive"), default="standard")
     ingest_parser.add_argument("--contextual", action="store_true", help="埋め込みに文書タイトルと見出しを加える")
 
     ask_parser = subparsers.add_parser("ask", help="質問を1件実行")
@@ -594,7 +642,7 @@ def main() -> None:
     try:
         #ingestだったら、DB作成
         if args.command == "ingest":
-            ingest(args.folder, args.db, args.embed_model, contextual=args.contextual)
+            ingest(args.folder, args.db, args.embed_model, contextual=args.contextual, chunking=args.chunking)
         #質問だったら、検索する
         elif args.command == "ask":
             answer(args.question, args.db, args.chat_model, args.embed_model, args.top_k, args.search, multi_query=args.multi_query, qwen_db=args.qwen_db, decompose=args.decompose, metric=args.metric, weights=args.weights, select=args.select_context, verify=args.verify_answer, context_top_k=args.context_top_k)
