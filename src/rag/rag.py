@@ -49,15 +49,69 @@ def embed_texts(texts: list[str], model: str) -> np.ndarray:
 
 #ファイルを読み込んで、テキストを結合して一つのテキストとする
 def read_document(path: Path) -> str:
+    """
+    ファイルを読み込み、テキストを結合して返す。
+    PDFはPyMuPDFを優先し、pypdfをフォールバックとして使用する。
+    """
+
     if path.suffix.lower() == ".pdf":
+
+        # 1. PyMuPDFで読み込み
+        try:
+            import pymupdf
+
+            doc = pymupdf.open(str(path))
+
+            text = "\n".join(
+                page.get_text("text") or ""
+                for page in doc
+            )
+
+            doc.close()
+
+            if text.strip():
+                return text
+
+        except ImportError:
+            pass
+
+        except Exception as exc:
+            print(f"PyMuPDFでの読み込みに失敗: {exc}")
+
+        # 2. pypdfで読み込み
         try:
             from pypdf import PdfReader
-        except ImportError as exc:
-            raise RuntimeError("PDFの読み込みには pypdf が必要です。pip install -r requirements.txt を実行してください。") from exc
-        reader = PdfReader(str(path))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
-    return path.read_text(encoding="utf-8", errors="replace")
 
+            reader = PdfReader(str(path))
+
+            text = "\n".join(
+                page.extract_text() or ""
+                for page in reader.pages
+            )
+
+            if text.strip():
+                return text
+
+        except ImportError as exc:
+            raise RuntimeError(
+                "PDFの読み込みには PyMuPDF または pypdf が必要です。"
+                "pip install pymupdf pypdf を実行してください。"
+            ) from exc
+
+        except Exception as exc:
+            raise RuntimeError(
+                f"PDFの読み込みに失敗しました: {exc}"
+            ) from exc
+
+        raise RuntimeError(
+            f"PDFからテキストを抽出できませんでした: {path}"
+        )
+
+    # その他のファイル
+    return path.read_text(
+        encoding="utf-8",
+        errors="replace"
+    )
 
 #結合したテキストをチャンク化して返す
 def normalize_text(text: str) -> str:
@@ -453,6 +507,29 @@ def select_context(question: str, hits: list[tuple[str, int, str, float]], chat_
     return [(number, hit[2]) for number, hit in enumerate(hits, start=1)]
 
 
+def explain_chunks_with_shap(
+    question: str,
+    context_hits: list[tuple[str, int, str, float]],
+    chat_model: str,
+    embed_model: str,
+) -> list[tuple[int, str, float]]:
+    """
+    各チャンクが回答生成に与えた寄与度（Shapley値相当のスコア）を返す想定の関数。
+    llmSHAP の具体的な API 呼び出しは導入する llmSHAP のバージョンに合わせて記述する。
+    """
+    try:
+        import llmshap  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "SHAP寄与度分析には llmshap パッケージが必要です。`pip install llmshap` を実行してください。"
+        ) from exc
+
+    # 1. 質問（固定）と各チャンク（評価対象ユニット）を用意する
+    # 2. llmSHAP 側でチャンクの組み合わせごとに Ollama (/api/chat) を呼び出し、
+    #    出力の変化や類似度から各チャンクの寄与度スコアを算出する
+    # 3. (元チャンク番号, source, 寄与度スコア) のリストを返す
+    raise NotImplementedError("導入した llmSHAP のインターフェースに合わせて実装してください。")
+
 def verify_answer(
     question: str, response: str, context: str,
     evidence: list[tuple[int, str]], chat_model: str,
@@ -537,6 +614,7 @@ def answer(
     select: bool = False,
     verify: bool = False,
     context_top_k: int | None = None,
+    shap: bool = False,  # ★ これを追加
 ) -> None:
     if context_top_k is not None and context_top_k < 1:
         raise RuntimeError("--context-top-k は1以上にしてください。")
@@ -599,6 +677,15 @@ def answer(
             verify_answer(question, response, full_context, full_evidence, chat_model, abstained=True)
         else:
             verify_answer(question, response, context, evidence, chat_model)
+
+
+    # ★ ここに入れる！（回答が出たあと、ランキング表示の前）
+    if shap:
+        contributions = explain_chunks_with_shap(question, context_hits, chat_model, embed_model)
+        print("\nチャンク寄与度 (llmSHAP):")
+        for rank_in_ctx, source, contrib in contributions:
+            print(f"  - [資料{rank_in_ctx}] {source}: {contrib:+.4f}")
+
     print(f"\n検索チャンクのランキング ({search}):")
     evidence_ranks = {number for number, _ in evidence}
     for rank, (source, index, content, score) in enumerate(hits, start=1):
@@ -637,6 +724,9 @@ def main() -> None:
         query_mode = query_parser.add_mutually_exclusive_group()
         query_mode.add_argument("--multi-query", action="store_true", help="言い換えクエリも検索して順位を統合")
         query_mode.add_argument("--decompose", action="store_true", help="質問を分解し、各サブ質問の上位チャンクを集める")
+        # query_parser（ask / chat 共通オプション）に追加する例:
+        query_parser.add_argument("--shap",action="store_true",help="各チャンクの回答への寄与度を llmSHAP で算出する",)
+
 
     args = parser.parse_args()
     try:
