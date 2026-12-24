@@ -507,28 +507,190 @@ def select_context(question: str, hits: list[tuple[str, int, str, float]], chat_
     return [(number, hit[2]) for number, hit in enumerate(hits, start=1)]
 
 
+
+def extract_score(value):
+    if isinstance(value, (int, float)):
+        return float(value)
+
+    if isinstance(value, dict):
+        print("Nested attribution:", value)
+
+        # 実際のキー構造を確認するため、ここでは変換しない
+        raise ValueError(
+            f"寄与度がdict形式です。実際の構造を確認してください: {value}"
+        )
+
+    raise TypeError(f"想定外の寄与度形式: {type(value)}")
+
 def explain_chunks_with_shap(
     question: str,
     context_hits: list[tuple[str, int, str, float]],
     chat_model: str,
     embed_model: str,
 ) -> list[tuple[int, str, float]]:
-    """
-    各チャンクが回答生成に与えた寄与度（Shapley値相当のスコア）を返す想定の関数。
-    llmSHAP の具体的な API 呼び出しは導入する llmSHAP のバージョンに合わせて記述する。
-    """
-    try:
-        import llmshap  # noqa: F401
-    except ImportError as exc:
-        raise RuntimeError(
-            "SHAP寄与度分析には llmshap パッケージが必要です。`pip install llmshap` を実行してください。"
-        ) from exc
 
-    # 1. 質問（固定）と各チャンク（評価対象ユニット）を用意する
-    # 2. llmSHAP 側でチャンクの組み合わせごとに Ollama (/api/chat) を呼び出し、
-    #    出力の変化や類似度から各チャンクの寄与度スコアを算出する
-    # 3. (元チャンク番号, source, 寄与度スコア) のリストを返す
-    raise NotImplementedError("導入した llmSHAP のインターフェースに合わせて実装してください。")
+    import requests
+
+    from llmSHAP import (
+        DataHandler,
+        BasicPromptCodec,
+        ShapleyAttribution,
+        TFIDFCosineSimilarity,
+    )
+    from llmSHAP.llm import LLMInterface
+
+    # ----------------------------------------
+    # 1. Ollama用LLMインターフェース
+    # ----------------------------------------
+    class OllamaInterface(LLMInterface):
+
+        def __init__(
+            self,
+            model_name: str,
+            base_url: str = "http://localhost:11434",
+        ):
+            self.model_name = model_name
+            self.base_url = base_url.rstrip("/")
+
+        def generate(self, prompt, tools=None, images=None):
+
+            if not isinstance(prompt, str):
+                prompt = str(prompt)
+
+            response = requests.post(
+                f"{self.base_url}/api/chat",
+                json={
+                    "model": self.model_name,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": prompt,
+                        }
+                    ],
+                    "stream": False,
+                    "options": {
+                        "temperature": 0,
+                    },
+                },
+                timeout=600,
+            )
+
+            response.raise_for_status()
+
+            return response.json()["message"]["content"]
+
+    # ----------------------------------------
+    # 2. SHAP対象のチャンクを辞書化
+    # ----------------------------------------
+    data = {
+        "question": question,
+    }
+
+    chunk_sources = {}
+
+    for i, hit in enumerate(context_hits, start=1):
+
+        chunk_text, chunk_id, source, score = hit
+
+        key = f"chunk_{i}"
+
+        data[key] = chunk_text
+        chunk_sources[key] = {
+            "rank": i,
+            "chunk_id": chunk_id,
+            "source": source,
+        }
+
+    if not chunk_sources:
+        return []
+
+    # ----------------------------------------
+    # 3. llmSHAPのデータハンドラー
+    # ----------------------------------------
+    handler = DataHandler(
+        data,
+        permanent_keys={"question"},
+    )
+
+    # ----------------------------------------
+    # 4. プロンプト設定
+    # ----------------------------------------
+    prompt_codec = BasicPromptCodec(
+        system=(
+            "あなたは保険に関する質問に回答するアシスタントです。"
+            "質問と提供された資料を確認し、資料に基づいて回答してください。"
+            "資料に記載されていない内容は推測しないでください。"
+        )
+    )
+
+    # ----------------------------------------
+    # 5. Ollamaモデル
+    # ----------------------------------------
+    model = OllamaInterface(
+        model_name=chat_model,
+    )
+
+    # ----------------------------------------
+    # 6. SHAP計算
+    # ----------------------------------------
+    explainer = ShapleyAttribution(
+        model=model,
+        data_handler=handler,
+        prompt_codec=prompt_codec,
+        use_cache=True,
+        verbose=False,
+        num_threads=1,
+        value_function=TFIDFCosineSimilarity(),
+    )
+
+    result = explainer.attribution()
+
+    print("\n===== SHAP DEBUG =====")
+    print("result type:", type(result))
+    print("result:", result)
+
+    print("\nattribution type:", type(result.attribution))
+    print("attribution:", result.attribution)
+
+    if isinstance(result.attribution, dict):
+        for key, value in result.attribution.items():
+            print(f"\nkey: {key}")
+            print("value type:", type(value))
+            print("value:", value)
+
+    # ----------------------------------------
+    # 7. 寄与度を取り出す
+    # ----------------------------------------
+    attribution = result.attribution
+
+    contributions = []
+
+    for key, value in attribution.items():
+
+        if key == "question":
+            continue
+
+        if key not in chunk_sources:
+            continue
+
+        score = float(value["score"])
+
+        info = chunk_sources[key]
+
+        contributions.append(
+            (
+                info["chunk_id"],
+                info["source"],
+                data[key],
+                score,
+            )
+        )
+
+    return sorted(
+        contributions,
+        key=lambda x: abs(x[3]),
+        reverse=True,
+    )
 
 def verify_answer(
     question: str, response: str, context: str,
@@ -614,8 +776,9 @@ def answer(
     select: bool = False,
     verify: bool = False,
     context_top_k: int | None = None,
-    shap: bool = False,  # ★ これを追加
-) -> None:
+    shap: bool = False,
+    shap_top_k: int = 3,  # 追加
+    ) -> None:
     if context_top_k is not None and context_top_k < 1:
         raise RuntimeError("--context-top-k は1以上にしてください。")
     score_label = METRIC_LABELS[metric] if search == "vector" else SEARCH_LABELS[search]
@@ -681,18 +844,30 @@ def answer(
 
     # ★ ここに入れる！（回答が出たあと、ランキング表示の前）
     if shap:
-        contributions = explain_chunks_with_shap(question, context_hits, chat_model, embed_model)
-        print("\nチャンク寄与度 (llmSHAP):")
-        for rank_in_ctx, source, contrib in contributions:
-            print(f"  - [資料{rank_in_ctx}] {source}: {contrib:+.4f}")
 
-    print(f"\n検索チャンクのランキング ({search}):")
-    evidence_ranks = {number for number, _ in evidence}
-    for rank, (source, index, content, score) in enumerate(hits, start=1):
-        status = "回答に使用" if rank in evidence_ranks else "回答に未使用"
-        print(f"\n--- {rank}位 | {score_label}: {score:.4f} | {status} | {source} (chunk {index}) ---")
-        print(content)
+        shap_hits = context_hits[:shap_top_k]
 
+        print(f"\nSHAP対象: 上位{len(shap_hits)}件")
+
+        contributions = explain_chunks_with_shap(
+            question,
+            shap_hits,
+            chat_model,
+            embed_model,
+        )
+
+        print("\n" + "=" * 80)
+        print("チャンク寄与度 (llmSHAP)")
+        print("=" * 80)
+
+        for chunk_id, source, chunk_text, score in contributions:
+
+            print(f"\nChunk ID : {chunk_id}")
+            print(f"Source   : {source}")
+            print(f"Score    : {score:.6f}")
+            print("-" * 80)
+            print(chunk_text)
+            print("-" * 80)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Ollamaで動くローカル文書RAG")
@@ -713,6 +888,8 @@ def main() -> None:
     chat_parser = subparsers.add_parser("chat", help="対話形式で質問")
     chat_parser.add_argument("--top-k", type=int, default=4, help="検索するチャンク数")
 
+
+
     for query_parser in (ask_parser, chat_parser):
         query_parser.add_argument("--context-top-k", type=int, help="回答用の候補を検索順位の上位N件に絞る")
         query_parser.add_argument("--verify-answer", action="store_true", help="回答の各主張を資料と照合する")
@@ -726,6 +903,12 @@ def main() -> None:
         query_mode.add_argument("--decompose", action="store_true", help="質問を分解し、各サブ質問の上位チャンクを集める")
         # query_parser（ask / chat 共通オプション）に追加する例:
         query_parser.add_argument("--shap",action="store_true",help="各チャンクの回答への寄与度を llmSHAP で算出する",)
+        query_parser.add_argument(
+            "--shap-top-k",
+            type=int,
+            default=3,
+            help="SHAP分析対象の検索上位チャンク数 (default: 3)",
+        )
 
 
     args = parser.parse_args()
@@ -735,7 +918,8 @@ def main() -> None:
             ingest(args.folder, args.db, args.embed_model, contextual=args.contextual, chunking=args.chunking)
         #質問だったら、検索する
         elif args.command == "ask":
-            answer(args.question, args.db, args.chat_model, args.embed_model, args.top_k, args.search, multi_query=args.multi_query, qwen_db=args.qwen_db, decompose=args.decompose, metric=args.metric, weights=args.weights, select=args.select_context, verify=args.verify_answer, context_top_k=args.context_top_k)
+            answer(args.question, args.db, args.chat_model, args.embed_model, args.top_k, args.search, multi_query=args.multi_query, qwen_db=args.qwen_db, decompose=args.decompose, metric=args.metric, weights=args.weights, select=args.select_context, verify=args.verify_answer, context_top_k=args.context_top_k,shap=args.shap,
+shap_top_k=args.shap_top_k)
         else:
             print("質問を入力してください。終了するには exit または quit と入力します。")
             while True:
